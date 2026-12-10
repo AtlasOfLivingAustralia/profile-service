@@ -55,6 +55,86 @@ class AttachmentService {
         }
     }
 
+    Map replacePublishedSound(String opusId, String profileId, String attachmentId, MultipartFile incomingFile, String extension) {
+
+        File destination = new File(
+            getPath(opusId, profileId, attachmentId, extension)
+        )
+
+        boolean destinationExisted = destination.exists()
+
+        destination.parentFile.mkdirs()
+
+        File temporary = File.createTempFile(
+            "published-sound-replacement-", ".tmp", destination.parentFile
+        )
+
+        File backup = null
+        boolean backupComplete = false
+
+        try {
+            incomingFile.transferTo(temporary)
+
+            if (destinationExisted) {
+                backup = File.createTempFile(
+                    "published-sound-backup-", ".tmp", destination.parentFile
+                )
+
+                java.nio.file.Files.copy(
+                    destination.toPath(),
+                    backup.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+                backupComplete = true
+            }
+
+            java.nio.file.Files.move(
+                temporary.toPath(),
+                destination.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+
+            return [
+                destination: destination,
+                backup: backup,
+                destinationExisted: destinationExisted
+            ]
+
+        } catch (Exception e) {
+            try {
+                if (backupComplete && backup?.exists()) {
+                    java.nio.file.Files.copy(
+                        backup.toPath(),
+                        destination.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                    )
+
+                    if (!backup.delete()) {
+                        log.warn("Failed to delete recovered sound backup ${backup}")
+                    }
+                } else if (!destinationExisted) {
+                    java.nio.file.Files.deleteIfExists(destination.toPath())
+                } else if (backup?.exists()) {
+                    // The original file should still be intact because replacement
+                    // cannot proceed until the backup copy completes.
+                    if (!backup.delete()) {
+                        log.warn("Failed to delete incomplete sound backup ${backup}")
+                    }
+                }
+            } catch (Exception restoreError) {
+                log.error(
+                    "Failed to restore published sound ${attachmentId}",
+                    restoreError
+                )
+                e.addSuppressed(restoreError)
+            }
+
+            throw e
+        } finally {
+            temporary.delete()
+        }
+    }
+
     File getAttachment(String opusId, String profileId, String attachmentId, String extension) {
         File file = new File(getPath(opusId, profileId, attachmentId, extension))
 
