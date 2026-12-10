@@ -848,6 +848,88 @@ class ProfileService extends BaseDataAccessService {
         }
     }
 
+
+    private void restoreDirectPublishedSound(Map replacement) {
+        File destination = replacement.destination as File
+        File backup = replacement.backup as File
+
+        if (backup?.exists()) {
+            java.nio.file.Files.copy(
+                backup.toPath(),
+                destination.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+        } else if (replacement.destinationExisted == false && destination) {
+            java.nio.file.Files.deleteIfExists(destination.toPath())
+        } else {
+            throw new IllegalStateException(
+                "Published sound backup is missing for ${replacement.attachmentId}"
+            )
+        }
+
+        if (backup?.exists() && !backup.delete()) {
+            log.warn("Failed to delete recovered sound backup ${backup}")
+        }
+    }
+
+    private void registerPublishedSoundReplacementRecovery(Profile profile, Map replacement) {
+        TransactionSynchronizationManager.registerSynchronization(
+            new TransactionSynchronization() {
+
+                @Override
+                void afterCompletion(int status) {
+                    File destination = replacement.destination as File
+                    File backup = replacement.backup as File
+
+                    if (status == TransactionSynchronization.STATUS_COMMITTED) {
+                        try {
+                            if (replacement.oldExtension &&
+                                replacement.oldExtension != replacement.newExtension) {
+
+                                File oldFile = attachmentService.getAttachment(
+                                    profile.opus.uuid,
+                                    profile.uuid,
+                                    replacement.attachmentId as String,
+                                    replacement.oldExtension as String
+                                )
+
+                                if (oldFile && !oldFile.delete()) {
+                                    log.warn("Failed to delete obsolete published sound ${oldFile}")
+                                }
+                            }
+
+                            if (backup?.exists() && !backup.delete()) {
+                                log.warn("Failed to delete sound backup ${backup}")
+                            }
+                        } catch (Exception e) {
+                            log.error(
+                                "Failed to clean up published sound ${replacement.attachmentId}",
+                                e
+                            )
+                        }
+
+                    } else if (status == TransactionSynchronization.STATUS_ROLLED_BACK) {
+                        try {
+                            restoreDirectPublishedSound(replacement)
+                        } catch (Exception e) {
+                            log.error(
+                                "Failed to restore published sound ${replacement.attachmentId}",
+                                e
+                            )
+                            // Retain any available backup for manual recovery.
+                        }
+
+                    } else {
+                        log.error(
+                            "Unknown transaction outcome for sound ${replacement.attachmentId}; retaining backup"
+                        )
+                    }
+                }
+            }
+        )
+    }
+
+
     private void cleanupPublishedAttachments(Profile profile, List<Map> soundReplacements, List<Attachment> removedPublishedAttachments) {
         // Clean up sound replacements after successful publication.
         soundReplacements.each { replacement ->
@@ -1646,15 +1728,52 @@ class ProfileService extends BaseDataAccessService {
                         it.uuid == existing.uuid
                     }
 
-                    if (!profile.draft) {
-                        throw new IllegalArgumentException(
-                            "Sound replacement requires the profile to be in draft mode"
-                        )
-                    }
-
                     String extension = soundValidation.extension as String
 
-                    if (isPublishedSound) {
+                    if (!profile.draft) {
+                        String oldExtension = Utils.getFileExtension(existing.filename)
+
+                        if (!TransactionSynchronizationManager.isSynchronizationActive() ||
+                            !TransactionSynchronizationManager.isActualTransactionActive()) {
+                            throw new IllegalStateException(
+                                "An active transaction is required to replace published sound ${existing.uuid}"
+                            )
+                        }
+
+                        Map replacement = attachmentService.replacePublishedSound(
+                            profile.opus.uuid,
+                            profile.uuid,
+                            existing.uuid,
+                            file,
+                            extension
+                        )
+
+                        Map directSoundReplacement = [
+                            attachmentId: existing.uuid,
+                            oldExtension: oldExtension,
+                            newExtension: extension,
+                            destination: replacement.destination,
+                            backup: replacement.backup,
+                            destinationExisted: replacement.destinationExisted
+                        ]
+
+                        try {
+                            registerPublishedSoundReplacementRecovery(profile, directSoundReplacement)
+                        } catch (Exception registrationError) {
+                            try {
+                                restoreDirectPublishedSound(directSoundReplacement)
+                            } catch (Exception restoreError) {
+                                log.error(
+                                    "Failed to restore published sound after callback registration failure",
+                                    restoreError
+                                )
+                                registrationError.addSuppressed(restoreError)
+                            }
+
+                            throw registrationError
+                        }
+
+                    } else if (isPublishedSound) {
                         attachmentService.saveDraftSoundReplacement(
                             profile.opus.uuid,
                             profile.uuid,
@@ -1669,6 +1788,7 @@ class ProfileService extends BaseDataAccessService {
                             existing.uuid,
                             extension
                         )
+
                     } else {
                         String oldExtension = Utils.getFileExtension(existing.filename)
 
@@ -1708,7 +1828,11 @@ class ProfileService extends BaseDataAccessService {
             profileOrDraft(profile).attachments << newAttachment
         }
 
-        save profile
+        if (!save(profile)) {
+            throw new IllegalStateException(
+                "Failed to save attachment changes for profile ${profile.uuid}"
+            )
+        }
 
         profileOrDraft(profile).attachments
     }

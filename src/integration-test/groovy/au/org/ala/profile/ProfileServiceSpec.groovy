@@ -2436,6 +2436,75 @@ class ProfileServiceSpec extends BaseIntegrationSpec {
         0 * service.attachmentService.saveDraftSoundReplacement(_, _, _, _, _)
     }
 
+    def "saveAttachment should replace a published sound without creating a draft"() {
+        given:
+        Opus opus = save new Opus(
+            title: "opus",
+            dataResourceUid: "123",
+            glossary: new Glossary()
+        )
+
+        String soundId = "published-sound-1234"
+
+        Profile profile = save new Profile(
+            opus: opus,
+            scientificName: "profile",
+            attachments: [
+                new Attachment(
+                    uuid: soundId,
+                    type: Attachment.TYPE_SOUND,
+                    title: "Original call",
+                    filename: "original.mp3",
+                    contentType: "audio/mpeg"
+                )
+            ]
+        )
+
+        CommonsMultipartFile replacement = Mock(CommonsMultipartFile) {
+            getOriginalFilename() >> "replacement.wav"
+            getContentType() >> "audio/wav"
+            isEmpty() >> false
+        }
+
+        service.attachmentService.validateSound(replacement) >> [
+            valid: true,
+            extension: "wav",
+            contentType: "audio/wav"
+        ]
+
+        when:
+        service.saveAttachment(
+            profile.uuid,
+            [
+                uuid: soundId,
+                type: Attachment.TYPE_SOUND,
+                title: "Updated call"
+            ],
+            replacement
+        )
+
+        profile = Profile.findByUuid(profile.uuid)
+
+        then:
+        profile.draft == null
+        profile.attachments.size() == 1
+
+        with(profile.attachments[0]) {
+            uuid == soundId
+            type == Attachment.TYPE_SOUND
+            title == "Updated call"
+            filename == "replacement.wav"
+            contentType == "audio/wav"
+        }
+
+        1 * service.attachmentService.replacePublishedSound(opus.uuid, profile.uuid, soundId, replacement, "wav") >> [
+            destination: null,
+            backup: null,
+            destinationExisted: false
+        ]
+    }
+
+
     def "renameProfile should use the case of the matched scientific name if the supplied name doesn't have the same case"() {
         given:
         Opus opus1 = new Opus(title: "opus1", dataResourceUid: "123", glossary: new Glossary())
@@ -2920,6 +2989,93 @@ class ProfileServiceSpec extends BaseIntegrationSpec {
         attribute.source == "Updated source"
         attribute.editors.size() == 1
         attribute.editors.first().name == "User 1"
+    }
+
+    def "saveAttachment should automatically restore published sound when metadata processing fails"() {
+        given:
+        Opus opus = save new Opus(
+            title: "opus",
+            dataResourceUid: "123",
+            glossary: new Glossary()
+        )
+
+        String soundId = "rollback-published-sound"
+
+        Profile profile = save new Profile(
+            opus: opus,
+            scientificName: "rollback test profile",
+            attachments: [
+                new Attachment(
+                    uuid: soundId,
+                    type: Attachment.TYPE_SOUND,
+                    title: "Original call",
+                    filename: "original.mp3",
+                    contentType: "audio/mpeg"
+                )
+            ]
+        )
+
+        File directory = Files.createTempDirectory("published-sound-rollback-").toFile()
+        File original = new File(directory, "${soundId}.mp3")
+        File backup = new File(directory, "${soundId}.backup")
+
+        original.text = "original recording"
+        backup.text = "original recording"
+
+        MockMultipartFile replacement = new MockMultipartFile(
+            "file",
+            "replacement.mp3",
+            "audio/mpeg",
+            "new recording".bytes
+        )
+
+        service.attachmentService.validateSound(replacement) >> [
+            valid: true,
+            extension: "mp3",
+            contentType: "audio/mpeg"
+        ]
+
+        Map metadata = new LinkedHashMap([
+            uuid: soundId,
+            type: Attachment.TYPE_SOUND
+        ]) {
+            @Override
+            Object get(Object key) {
+                if (key == "title") {
+                    throw new IllegalStateException("Simulated metadata failure")
+                }
+                super.get(key)
+            }
+        }
+
+        when:
+        try {
+            service.saveAttachment(profile.uuid, metadata, replacement)
+        } finally {
+            // Keep the files available until assertions execute.
+        }
+
+        then:
+        def error = thrown(IllegalStateException)
+        error.message == "Simulated metadata failure"
+
+        1 * service.attachmentService.replacePublishedSound(
+            opus.uuid, profile.uuid, soundId, replacement, "mp3"
+        ) >> {
+            original.text = "new recording"
+            [
+                destination: original,
+                backup: backup,
+                destinationExisted: true
+            ]
+        }
+
+        original.exists()
+        original.text == "original recording"
+        !backup.exists()
+
+        cleanup:
+        directory?.deleteDir()
     }
 
 }
