@@ -47,7 +47,15 @@ class SanitizerPolicy {
     // TODO check for allowed css classes
     final static CSS = new HtmlPolicyBuilder().allowElements("img").allowAttributes("class").onElements("img").toFactory()
 
-    final sanitizer = FORMATTING.and(STYLES).and(LINKS).and(BLOCKS).and(IMAGES).and(TABLES).and(FONT_ATTRIBUTES).and(CSS)
+    // Preserve CKEditor table wrappers and captions.
+    final static CKEDITOR_TABLE = new HtmlPolicyBuilder()
+        .allowElements("figure", "figcaption")
+        .allowAttributes("class")
+        .matching(Pattern.compile("table"))
+        .onElements("figure")
+        .toFactory()
+
+    final sanitizer = FORMATTING.and(STYLES).and(LINKS).and(BLOCKS).and(IMAGES).and(TABLES).and(FONT_ATTRIBUTES).and(CSS).and(CKEDITOR_TABLE)
 
     final singleLine = FORMATTING
 
